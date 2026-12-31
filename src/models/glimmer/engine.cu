@@ -72,6 +72,8 @@ void Engine::Impl::start() {
             k.tl_log = log_tl && !strcmp(log_tl,"1");
             const char* o_tl=getenv("G1_TL_O");
             k.tl_o=o_tl && !strcmp(o_tl,"1");
+            const char* verify=getenv("G1_REG_VERIFY");
+            k.v_on=verify && !strcmp(verify,"1");
             const char* profile=getenv("G1_PROFILE");
             if (profile && !strcmp(profile,"1")) k.prof.init();
         }
