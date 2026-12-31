@@ -250,12 +250,20 @@ double Sessions::share_memory() {
     return -e_.memory_give(spare);
 }
 
-bool Sessions::stow(Conv& c) {
+bool Sessions::stow(Conv& c, int live_match) {
     if (!keep(c, c.done)) return false;
     save_pages(c, 1 << 30, EVICT);
     int have = 0;
     for (const auto& p : c.pages) have += p.second.n;
     if (have < c.done) return false;
+    // The best branch may be at a live window rather than a kept point. Preserve it before giving up the only usable slot.
+    // Finish the marked head first, since keeping it can prune older, noncanonical points. If the extra window does not fit,
+    // the original conversation is still archived whole and the next best() falls back to its retained points.
+    if (live_match > 0 && c.holds(live_match)) {
+        keep_head(c);
+        wait_copies();
+        keep(c, live_match);
+    }
     give_up(c);
     return true;
 }
@@ -332,7 +340,7 @@ int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer
         if (again || !m.c || m.c->slot < 0 || m.c->busy) return -1;
         // the conversation it would branch from is itself in the way: to host memory with it, or (no room there) its place is taken
         const Units kept = m.k ? m.k->b : nullptr;            // (stow changes the list m.k points into)
-        if (!stow(*m.c)) {
+        if (!stow(*m.c, m.k ? 0 : m.pos)) {
             if (!m.c->holds(m.pos)) window = kept;
             m = {m.c, m.c->holds(m.pos) || window ? m.pos : 0, false, nullptr};
             if (!room(needs(m.c, n), m.c)) return -1;

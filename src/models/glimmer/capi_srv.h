@@ -169,7 +169,7 @@ private:
     bool branch(const Match& m, Conv& c);                     // c (in a slot, nothing in it) goes on from there
     void join(Conv& c);                                       // a prompt without rows so far: branches off if another one has got further meanwhile
     Conv* ahead(const Conv& c) const;                         // the prompt in flight that is computing a beginning c shares
-    bool stow(Conv& c);                                       // to host memory as a whole; false: no room there
+    bool stow(Conv& c, int live_match);                       // to host memory as a whole, keeping the branch window if possible; false: no room there
     Reply& reply(int slot);
     SampleRow row_of(const Reply& r, int slot, int pos, int before) const;   // pos: of the token that is chosen
     void wait_copies();

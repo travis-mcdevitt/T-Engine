@@ -135,6 +135,64 @@ static void clients() {
     client("host memory for 12 windows: the prompt's and the reply's end go before the newest message's begin", 1, 12, 3000, 3000, 1, 400, 12.1, 99, 65000);
 }
 
+// A short edit of the newest message still lies in the source's live rings. With one slot the source must be stowed before the
+// branch can take its place. Keep the selected window as well as the original reply so neither branch computes the history again.
+static void single_slot_suffix_edit() {
+    auto run = [](int n, bool late, int host, bool expired, bool marked) {
+        LAZY = late;
+        constexpr int sys = 146;
+        const double gb = host == 0 ? 0. : host == 1 ? 7.5 * Engine::WIN_UNITS * Engine::UNIT_AT / 1e9 : 8.;
+        Env v(1, 800, gb);
+        auto p = text(71, n);
+        p[sys - 1] = p[n - 3] = END_OF_TURN;
+        if (marked) p[n - 400] = END_OF_TURN;
+        const int a = v.start(p, sys);
+        if (a < 0) { res("single-slot suffix edit: starting source", false); return; }
+        v.reply(a, 77);
+        const Conv& source = *v.s.running(a)->c;
+        const auto old = std::vector<int>(source.ids.begin(), source.ids.begin() + source.done);
+        const int at = expired ? n - 2500 : n - 3;
+        const bool live = source.holds(at), had_mark = source.mark;
+        v.s.release(a);
+        auto b = cat({p.begin(), p.begin() + at}, text(72, 7));
+        b[b.size() - 3] = END_OF_TURN;
+        const int probe = v.s.probe(b.data(), (int)b.size(), {});
+        const auto rows = M.rows;
+        const int slot = v.start(b, sys);
+        if (slot < 0) { res("single-slot suffix edit: starting branch", false); return; }
+        const int reused = v.s.reused(slot);
+        const auto again = M.rows - rows;
+        u64 h = 1;
+        for (int x : b) h = hstep(h, x);
+        bool ok = v.s.running(slot)->first == next_token(h);
+        v.reply(slot, 77), v.s.release(slot);
+        const int want = expired || host == 1 ? sys : at;
+        ok &= live == !expired && (!marked || had_mark) && probe == (expired ? sys : at);
+        ok &= reused == want && again == (int)b.size() - want;
+        // The old branch remains returnable at its reply end if its host archive fitted. With no archive an in-place cut is expected.
+        int returned = 0;
+        if (host) {
+            const auto continuation = cat(old, text(73, 7));
+            const int back = v.start(continuation, sys);
+            if (back >= 0) returned = v.s.reused(back), v.s.release(back);
+            ok &= returned == (int)old.size();
+        }
+        res("single-slot suffix edit " + std::to_string(n) + (late ? ", late copies" : ", immediate copies") +
+            (expired ? ", expired live window" : host == 0 ? ", no archive" : host == 1 ? ", no spare window" : "") +
+            (marked ? ", pending message head" : ""),
+            ok && !M.bad, "probe=" + std::to_string(probe) + ", reused=" + std::to_string(reused) +
+            ", rows=" + std::to_string(again) + ", original reply end reused=" + std::to_string(returned));
+    };
+    for (bool late : {false, true}) {
+        run(54686, late, 2, false, false);
+        run(8192, late, 2, false, true);
+        run(54686, late, 1, false, false);
+        run(54686, late, 0, false, false);
+        run(8192, late, 2, true, false);
+    }
+    LAZY = false;
+}
+
 static void cases() {
     const double unit = Engine::UNIT_AT;
     { LAZY = false; Env v(8, 6000, 20);
@@ -628,7 +686,9 @@ static void random_runs(long runs, long seed0) {
 }
 
 int main(int argc, char** argv) {
-    cases(), same_length(), moving_note(), clients(), trees(), steps(), random_runs(argc > 1 ? atol(argv[1]) : 200, argc > 2 ? atol(argv[2]) : 1);
+    single_slot_suffix_edit();
+    if (argc <= 1 || strcmp(argv[1], "--suffix-edit"))
+        cases(), same_length(), moving_note(), clients(), trees(), steps(), random_runs(argc > 1 ? atol(argv[1]) : 200, argc > 2 ? atol(argv[2]) : 1);
     printf(failed ? "%d failed\n" : "all passed\n", failed);
     return failed != 0;
 }
