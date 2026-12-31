@@ -63,6 +63,18 @@ void Engine::Impl::start() {
         cudaDeviceProp pr;
         GL_CK(cudaGetDeviceProperties(&pr, k.dev));
         k.sms = pr.multiProcessorCount;
+        if (ng == 1 && pr.major == 7 && pr.minor == 5) {
+            const char* on_tl = getenv("G1_TL_QKVG");
+            const char* log_tl = getenv("G1_TL_STATS");
+            k.tl_on = on_tl && !strcmp(on_tl,"1");
+            const char* mlp_tl = getenv("G1_TL_MLP");
+            k.tl_mlp = mlp_tl && !strcmp(mlp_tl,"1");
+            k.tl_log = log_tl && !strcmp(log_tl,"1");
+            const char* o_tl=getenv("G1_TL_O");
+            k.tl_o=o_tl && !strcmp(o_tl,"1");
+            const char* profile=getenv("G1_PROFILE");
+            if (profile && !strcmp(profile,"1")) k.prof.init();
+        }
         if (const char* e = getenv("GLIMMER_TEST_SMS")) { int v[NG_MAX] = {}; sscanf(e, "%d,%d,%d", v, v + 1, v + 2); if (v[k.rank] > 0) k.sms = std::min(k.sms, v[k.rank]); }   // tests: smaller cards, unequal ones
         GL_CK(cudaStreamCreate(&k.s)), GL_CK(cudaStreamCreate(&k.copies));
         GL_CK(cudaEventCreateWithFlags(&k.step_ev, cudaEventDisableTiming)), GL_CK(cudaEventCreateWithFlags(&k.copy_ev, cudaEventDisableTiming));
@@ -433,7 +445,7 @@ Engine::~Engine() {
         if (getenv("GLIMMER_CLOCKS")) for (int r = 0; r < p->ng; r++) { const int T = atoi(getenv("GLIMMER_CLOCKS")); if (T > HALF_ROWS) print_clocks(*p, p->cards[r], T); else print_events(*p, p->cards[r], T); }
 #endif
         p->tower.v.reset();                                   // it works in our memory
-        for (int r = 0; r < p->ng; r++) { Card& k = p->cards[r]; cudaSetDevice(k.dev); for (auto& g : k.graphs) cudaGraphExecDestroy(g.second); k.vm.free_all(); }
+        for (int r = 0; r < p->ng; r++) { Card& k = p->cards[r]; cudaSetDevice(k.dev); k.prof.close(); for (auto& g : k.graphs) cudaGraphExecDestroy(g.second); k.vm.free_all(); }
         p->front.vm.free_all();
         p->mem.free_all();
         for (int r = 0; r < p->ng; r++) { Card& k = p->cards[r]; cudaSetDevice(k.dev), cudaStreamDestroy(k.s), cudaStreamDestroy(k.copies); if (k.xs) cudaStreamDestroy(k.xs); }
@@ -468,7 +480,7 @@ template <class F> static void in_turn(Engine::Impl& e, F f) {
 #include "kv_fronts.cuh"
 #include "vision_work.cuh"
 namespace gl {
-void Engine::sync() { in_turn(*p, [&](Card& c) { GL_CK(cudaStreamSynchronize(c.s)); p->joined(c.s); }); p->team.rouse(); }
+void Engine::sync() { in_turn(*p, [&](Card& c) { GL_CK(cudaStreamSynchronize(c.s)); c.prof.dump(); p->joined(c.s); }); p->team.rouse(); }
 int Engine::cards() const { return p->ng; }
 long long Engine::pool_positions() const {
     long long n = 1ll << 60;
@@ -724,6 +736,7 @@ void Engine::Impl::sample(float* z, const float* amax, std::vector<SampleRow>& r
     note(c.s, "sampler", {{z, (size_t)k * VOCAB * 4, true}});
     k_sample<false><<<k, S_TH, 0, c.s>>>(z, amax, c.smp, reinterpret_cast<const int*>(c.tables), c.masks, c.chosen);   // the tables of a step begin with its token ids
     GL_CK(cudaStreamSynchronize(c.s));
+    c.prof.dump();
     team.rouse();
     out.assign(c.chosen, c.chosen + k);
     for (int i = 0; i < k; i++) {
