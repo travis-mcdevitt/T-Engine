@@ -180,12 +180,39 @@ static bool try_tl_mlp(Card& c, const Mat& m, const Act& x, int epi, void* y, in
     }
     return take;
 }
+extern "C" cudaError_t g1_tl_o(cudaStream_t, const void*, const void*, const float*,
+                                const void*, const float*, const float*, void*);
+static bool try_tl_o(Card& c, const Mat& m, const Act& x, int epi, void* y, int ldy, float* amax) {
+    static_assert(HID==6656 && GRP==256 && sizeof(bf16)==2);
+    if (c.several || !c.whole || c.kv0 || c.nkv!=KV_HEADS || epi!=E_BF || m.K!=4096 ||
+        m.N!=HID || y!=c.y || x.T<=GRAPH_ROWS) return false;
+    bool packed=false;
+    for (const auto& l:c.layers) if (l.o.w==m.w && l.o.sc==m.sc && l.o.grid==m.grid && l.o.N==HID && l.o.K==4096) {
+        packed=true;
+        break;
+    }
+    auto ok=[](const void* p, size_t a){ return p && !(reinterpret_cast<uintptr_t>(p)%a); };
+    const bool fit=packed && x.T==2048 && c.R==2048 && x.ldt==2048 && ldy==HID && !amax && !x.x &&
+        x.q==c.ao8 && x.xs==c.ao_s && x.amax==c.amax_o && ok(m.w,16) && ok(m.sc,8) && ok(m.grid,4) &&
+        ok(x.q,16) && ok(x.xs,4) && ok(x.amax,4) && ok(y,2);
+    cudaStreamCaptureStatus cap=cudaStreamCaptureStatusNone;
+    if (fit) GL_CK(cudaStreamIsCapturing(c.s,&cap));
+    if (cap!=cudaStreamCaptureStatusNone) return false;
+    const bool take=fit && c.tl_o;
+    if (take) GL_CK(g1_tl_o(c.s,m.w,m.sc,m.grid,x.q,x.xs,x.amax,y));
+    if (c.tl_log) {
+        ++c.o_calls; c.o_fit+=fit; c.o_launch+=take;
+        if (c.o_calls==1) fprintf(stderr,"G1_O T=%d R=%d ldt=%d ldy=%d N=%d K=%d\n",x.T,c.R,x.ldt,ldy,m.N,m.K);
+    }
+    return take;
+}
 void Engine::Impl::product(Card& c, const Mat& m, const Act& x, int epi, void* y, int ldy, float* amax) {
     if (!m.N) return;
     maybe_late(c);
     note_product(c, m, x, epi, y, ldy, amax);
     if ((c.tl_on || c.tl_log) && x.T > GRAPH_ROWS && try_tl_qkvg(c, m, x, epi, y, ldy, amax)) return;
     if ((c.tl_mlp || c.tl_log) && x.T > GRAPH_ROWS && try_tl_mlp(c, m, x, epi, y, ldy, amax)) return;
+    if ((c.tl_o || c.tl_log) && x.T > GRAPH_ROWS && try_tl_o(c, m, x, epi, y, ldy, amax)) return;
     if (!c.several && round_product(c.s, c.dev, c.sms, m, x, epi, y, ldy, amax)) return;   // one card, 17 to 32 rows: step_round.cu (GLIMMER_ROUND)
     if (epi == E_GLU) run_product<E_GLU>(c, m, x, y, ldy, amax, now.chunk);
     else if (epi == E_BF) run_product<E_BF>(c, m, x, y, ldy, amax, now.chunk);
@@ -224,7 +251,10 @@ void Engine::Impl::replay(Card& c, int key, const std::function<void()>& launch)
         GL_CK(made);
         it = c.graphs.emplace(key, e).first;
     }
+    c.prof.mark(c.s,G1Intervals::START);
     GL_CK(cudaGraphLaunch(it->second, c.s));
+    c.prof.mark(c.s,key>=0?G1Intervals::VERIFY:(key<=-(1<<24)?G1Intervals::CTX:G1Intervals::DRAFT),
+                key>=0?(key&0xffffff)%1000:(-key)%32);
 }
 char* Engine::Impl::next_tables(Card& c) {                   // a host block no copy still reads
     GL_CK(cudaEventSynchronize(c.tables_ev[c.tables_at]));
@@ -429,13 +459,18 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
     const int oc = cards ? sh.o[c.rank] * 16 : 0, gc = cards ? sh.glu[c.rank] * 16 : 0, dc = cards ? sh.down[c.rank] * 16 : 0;   // the first column of this card's part
     // the gates of this layer, of the next one, by tiles of card 1 in the launch of down in front of the layer: the same answer on all cards
     const bool by_tiles = r.half && !r.stream && r.gated && now.gates && p2p && !r.steer, tiles_now = by_tiles && r.started, tiles_next = by_tiles && r.into;
+    using I=G1Intervals;
+    auto stamp=[&](int tag){ if(rows==2048 && !cards) c.prof.mark(c.s,tag); };
+    stamp(I::START);
     if (c.nkv) {
         const RawForm raw = raw_form(c, r.gated);
         if (!r.started) product(c, rows_of(y.qkvg, raw.row0, raw.n), act_of(c.x, rows), E_BF, c.raw, raw.n, nullptr);
+        stamp(I::Q);
         AttRows a = r.att;
         if (r.gated) a.gate_in = gate_words(c, l), a.gate_tiles = tiles_now;
         if (r.front) a.keys = KEYS_REST, a.front_in = front.in[c.kv0], a.front_send = front.words, a.front_half = (size_t)GRAPH_ROWS * FRONT_B;
         attend(c, l, a, r.dec);
+        stamp(is_global(l)?I::GLOBAL:I::WIN);
     } else if (r.gated && !tiles_now) {
         if (!r.stream || !r.started) for (int h = 0; h < KV_HEADS; h++) product(c, rows_of(y.qkvg, h ? RAW - GATE_H : 0, GATE_H), act_of(c.x, rows), E_BF, c.raw + h * GATE_H, 2 * GATE_H, nullptr);
         maybe_late(c);
@@ -474,13 +509,17 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
     } else {
     if (cards) k_quant_rows<<<rows + idle, 256, 0, c.s>>>(c.ao, 4096, link(c, X_ATT, l, att_at), c.ao8, c.ao_s, R, c.amax_o, rows, part_warm(po, 32));
     else if (!r.dec) k_quant<true><<<rows, 416, 0, c.s>>>(c.ao, 4096, c.ao8, c.ao_s, R, c.amax_o, nullptr);
+    stamp(I::AQ);
     product(c, po, act8(c.ao8, c.ao_s, c.amax_o), E_BF, c.y + oc, HID, nullptr);
+    stamp(I::OUT);
     maybe_late(c);
     res();
     if (cards) k_residual<true, false, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_att, y.pre_ffn, c.x, Steer{}, l, link(c, X_O, l, sh.o), part_warm(pg, 16), c.amax_f);
     else k_residual<true, false><<<g + more, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_att, y.pre_ffn, c.x, Steer{}, l, Link{}, warm(&y.glu, p1), c.amax_f);
     }
+    stamp(I::R1);
     product(c, pg, act_of(c.x, rows), E_GLU, c.ffn + gc, FFN, c.amax_f);
+    stamp(I::GATE);
     maybe_late(c);
     if (cards && order) note(c.s, "gathered down input", {rect(c.ffn, FFN * 2, FFN * 2, n, false), rect(c.ffn8, FFN, FFN, n, true), rect(c.ffn_s, n * 4, (size_t)R * 4, FFN / GRP, true), rect(c.amax_f, n * 4, 0, 1, true)});
     const Steer sr = r.steer ? Steer{r.steer, c.vectors, LAYERS} : Steer{};
@@ -504,7 +543,9 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
     if (cards) k_quant8<<<rows + idle, 416, 0, c.s>>>(c.ffn, FFN, link(c, X_FFN, l, sh.glu), link(c, X_TOP, l, nullptr), c.ffn8, c.ffn_s, R, c.amax_f, rows, part_warm(pd, ng == 2 ? 24 : 16));
     else if (rows <= rows_cols) k_quant_cols<1><<<rows * (FFN / 512), 32, 0, c.s>>>(c.ffn, FFN, c.ffn8, c.ffn_s, R, c.amax_f, rows);   // by columns on all SMs: 2 us shorter; warming blocks beside it bring nothing
     else k_quant<true><<<rows + more, 416, 0, c.s>>>(c.ffn, FFN, c.ffn8, c.ffn_s, R, c.amax_f, nullptr, rows, warm(&y.down, 4));
+    stamp(I::FQ);
     product(c, pd, act8(c.ffn8, c.ffn_s, c.amax_f), E_BF, c.y + dc, HID, nullptr);
+    stamp(I::DOWN);
     maybe_late(c);
     res();
     if (cards) {
@@ -516,6 +557,7 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
         else k_residual<true, false, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, lk, wm);
     } else if (r.steer) k_residual<true, true><<<g, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, Link{});
     else k_residual<true, false><<<g + more, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, Link{}, l + 1 < LAYERS ? warm(&c.layers[l + 1].qkvg, rows > 8 ? 1 : 2) : warm(&c.head, p1));
+    stamp(I::R2);
 }
 // The head over INT8 rows x: logits on card 0, from its row `first` on. Several cards: each computes its slice, card 0 gets the best tokens of the others
 // (kernels/sample_cards.cuh)
@@ -750,9 +792,9 @@ void Engine::Impl::compute(Card& c, const Step& st) {
     if (T <= GRAPH_ROWS && !cut && !st.row0) replay(c, T + 1000 * steered + 2000 * st.fronted + (streamed(T) || (halved(T) && (now.apart || now.gates || now.help)) ? 4000 * (1 + variant(now)) : 0) + (zero ? 1 << 24 : 0), launch); else launch();
     GL_CK(cudaGetLastError());
     if (c.tl_log && T > GRAPH_ROWS)
-        fprintf(stderr, "G1_CHUNK T=%d want=%d q_calls=%d q_fit=%d q_launch=%d g_calls=%d g_fit=%d g_launch=%d d_calls=%d d_fit=%d d_launch=%d\n",
+        fprintf(stderr, "G1_CHUNK T=%d want=%d q_calls=%d q_fit=%d q_launch=%d g_calls=%d g_fit=%d g_launch=%d d_calls=%d d_fit=%d d_launch=%d o_calls=%d o_fit=%d o_launch=%d\n",
                 T,nw,c.tl_calls,c.tl_fit,c.tl_launch,c.mlp_calls[0],c.mlp_fit[0],c.mlp_launch[0],
-                c.mlp_calls[1],c.mlp_fit[1],c.mlp_launch[1]);
+                c.mlp_calls[1],c.mlp_fit[1],c.mlp_launch[1],c.o_calls,c.o_fit,c.o_launch);
 }
 
 void Engine::Impl::forward(const std::vector<Run>& runs) {

@@ -131,7 +131,41 @@ constexpr size_t X_ROW_B[X_KINDS] = {4096 * 2, HID * 2, NG_MAX * 4, FFN, HID * 2
 constexpr int MARKS = 1024;                                  // events of a card, more than a prompt chunk needs
 constexpr int X_INST[3][X_KINDS] = {{1, 1, 2, 1, 1, 2, 1}, {2, 2, 4, 2, 2, 4, 2}, {5, 5, 5, 5, 5, 0, 0}};   // instances that take turns: P2P, host memory, there the drafter's (5 layers)
 
+// Opt-in stream intervals. No added stream sync and no events inside captured graphs.
+struct G1Intervals {
+    struct Rec { cudaEvent_t ev; int tag, n; };
+    std::vector<Rec> pool;
+    size_t end = 0;
+    enum { START, Q, WIN, GLOBAL, AQ, OUT, R1, GATE, FQ, DOWN, R2, VERIFY, DRAFT, CTX, COUNT };
+    void init() {
+        pool.resize(2600);
+        for (auto& e : pool) GL_CK(cudaEventCreate(&e.ev));
+    }
+    void mark(cudaStream_t s, int tag, int n=0) {
+        if (end >= pool.size()) return;
+        auto& e = pool[end++];
+        e.tag=tag; e.n=n;
+        GL_CK(cudaEventRecord(e.ev,s));
+    }
+    void dump() {   // only after an existing engine synchronization
+        if (!end) return;
+        float sum[COUNT]={}; int counts[COUNT]={};
+        for (size_t i=1;i<end;i++) if (int t=pool[i].tag) {
+            float ms;
+            GL_CK(cudaEventElapsedTime(&ms,pool[i-1].ev,pool[i].ev));
+            sum[t]+=ms; ++counts[t];
+            if (t>=VERIFY) fprintf(stderr,"G1_GRAPH kind=%d n=%d ms=%.6f\n",t,pool[i].n,ms);
+        }
+        if (counts[Q]) fprintf(stderr,"G1_PF blocks=%d windows=%d globals=%d q=%.5f win=%.5f global=%.5f att_quant=%.5f o=%.5f res1=%.5f gate=%.5f ffn_quant=%.5f down=%.5f res2=%.5f truncated=%d\n",
+            counts[Q],counts[WIN],counts[GLOBAL],sum[Q],sum[WIN],sum[GLOBAL],sum[AQ],sum[OUT],sum[R1],sum[GATE],sum[FQ],sum[DOWN],sum[R2],int(end==pool.size()));
+        end=0;
+    }
+    void close() { for (auto& e : pool) cudaEventDestroy(e.ev); pool.clear(); }
+};
 struct Card {
+    G1Intervals prof;
+    bool tl_o=false;
+    int o_calls=0, o_fit=0, o_launch=0;
     bool tl_on = false, tl_log = false, tl_mlp = false;
     int mlp_calls[2] = {}, mlp_fit[2] = {}, mlp_launch[2] = {};
     int tl_calls = 0, tl_fit = 0, tl_launch = 0;
