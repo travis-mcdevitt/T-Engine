@@ -206,10 +206,40 @@ static bool try_tl_o(Card& c, const Mat& m, const Act& x, int epi, void* y, int 
     }
     return take;
 }
+// Only the target's main, single-card verification graphs. Use the engine's own
+// register-resident k_verify_t, with measured warps and no changes to arithmetic.
+static bool try_reg_verify(Card& c,const Mat& m,const Act& x,int epi,void* y,int ldy,float* amax) {
+    static_assert(HID==6656 && RAW==8704 && FFN==19968 && GRP==256);
+    if (!c.v_capture || c.several || !c.whole || c.kv0 || c.nkv!=KV_HEADS || x.x ||
+        (x.T!=16 && x.T!=24 && x.T!=32) || x.ldt!=2048 || c.R!=2048) return false;
+    int which=-1;
+    if (epi==E_GLU && y==c.ffn && ldy==FFN && m.N==2*FFN && m.K==HID && amax==c.amax_f) which=1;
+    if (epi==E_BF && !amax) {
+        if (y==c.raw && ldy==RAW && m.N==RAW && m.K==HID) which=0;
+        if (y==c.y && ldy==HID && m.N==HID && m.K==FFN) which=2;
+        if (y==c.y && ldy==HID && m.N==HID && m.K==4096 && x.T==16) which=3;
+    }
+    if (which<0 || !m.w || !m.sc || !m.grid || !y || !x.q || !x.xs || !x.amax) return false;
+    if (which<=1 && (x.q!=c.x.q || x.xs!=c.x.xs || x.amax!=c.x.amax)) return false;
+    if (which==2 && (x.q!=c.ffn8 || x.xs!=c.ffn_s || x.amax!=c.amax_f)) return false;
+    if (which==3 && (x.q!=c.ao8 || x.xs!=c.ao_s || x.amax!=c.amax_o)) return false;
+    for (const auto& layer : c.layers) {
+        const Mat& w=which==0?layer.qkvg:which==1?layer.glu:which==2?layer.down:layer.o;
+        if (m.w!=w.w || m.sc!=w.sc || m.grid!=w.grid || m.N!=w.N || m.K!=w.K) continue;
+        ++c.v_fit[which];
+        if (!c.v_on) return false;
+        const int warps=x.T==32?4:2;
+        if (epi==E_GLU) run_tiles<E_GLU>(c,m,x,y,ldy,amax,warps);
+        else run_tiles<E_BF>(c,m,x,y,ldy,amax,warps);
+        return true;
+    }
+    return false;
+}
 void Engine::Impl::product(Card& c, const Mat& m, const Act& x, int epi, void* y, int ldy, float* amax) {
     if (!m.N) return;
     maybe_late(c);
     note_product(c, m, x, epi, y, ldy, amax);
+    if (c.v_capture && try_reg_verify(c,m,x,epi,y,ldy,amax)) return;
     if ((c.tl_on || c.tl_log) && x.T > GRAPH_ROWS && try_tl_qkvg(c, m, x, epi, y, ldy, amax)) return;
     if ((c.tl_mlp || c.tl_log) && x.T > GRAPH_ROWS && try_tl_mlp(c, m, x, epi, y, ldy, amax)) return;
     if ((c.tl_o || c.tl_log) && x.T > GRAPH_ROWS && try_tl_o(c, m, x, epi, y, ldy, amax)) return;
@@ -242,19 +272,28 @@ void Engine::Impl::replay(Card& c, int key, const std::function<void()>& launch)
     if (it == c.graphs.end()) {
         cudaGraph_t g;
         cudaGraphExec_t e;
+        c.v_capture=key>=0 && (c.v_on || c.tl_log);
+        c.v_fit={};
         GL_CK(cudaStreamBeginCapture(c.s, cudaStreamCaptureModeThreadLocal));
         launch();
+        c.v_capture=false;
         GL_CK(cudaStreamEndCapture(c.s, &g));
         const cudaError_t made = cudaGraphInstantiate(&e, g, 0);
         GL_CK(cudaGraphDestroy(g));
         if (made == cudaErrorMemoryAllocation) { launch(); return; }   // no memory for it now: kernel by kernel, and another try next time
         GL_CK(made);
         it = c.graphs.emplace(key, e).first;
+        if (c.tl_log && key>=0) c.v_nodes[key]=c.v_fit;
     }
     c.prof.mark(c.s,G1Intervals::START);
     GL_CK(cudaGraphLaunch(it->second, c.s));
     c.prof.mark(c.s,key>=0?G1Intervals::VERIFY:(key<=-(1<<24)?G1Intervals::CTX:G1Intervals::DRAFT),
                 key>=0?(key&0xffffff)%1000:(-key)%32);
+    if (c.tl_log && key>=0) {
+        const auto& n=c.v_nodes.at(key);
+        fprintf(stderr,"G1_VERIFY T=%d opt=%d q=%d gate=%d down=%d o=%d\n",
+            (key&0xffffff)%1000,int(c.v_on),n[0],n[1],n[2],n[3]);
+    }
 }
 char* Engine::Impl::next_tables(Card& c) {                   // a host block no copy still reads
     GL_CK(cudaEventSynchronize(c.tables_ev[c.tables_at]));

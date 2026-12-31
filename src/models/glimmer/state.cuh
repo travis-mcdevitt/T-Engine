@@ -164,7 +164,9 @@ struct G1Intervals {
 };
 struct Card {
     G1Intervals prof;
-    bool tl_o=false;
+    bool tl_o=false, v_on=false, v_capture=false;
+    std::array<int,4> v_fit{};
+    std::map<int,std::array<int,4>> v_nodes;
     int o_calls=0, o_fit=0, o_launch=0;
     bool tl_on = false, tl_log = false, tl_mlp = false;
     int mlp_calls[2] = {}, mlp_fit[2] = {}, mlp_launch[2] = {};
