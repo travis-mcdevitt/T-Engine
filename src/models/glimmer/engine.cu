@@ -67,6 +67,8 @@ void Engine::Impl::start() {
             const char* on_tl = getenv("G1_TL_QKVG");
             const char* log_tl = getenv("G1_TL_STATS");
             k.tl_on = on_tl && !strcmp(on_tl,"1");
+            const char* mlp_tl = getenv("G1_TL_MLP");
+            k.tl_mlp = mlp_tl && !strcmp(mlp_tl,"1");
             k.tl_log = log_tl && !strcmp(log_tl,"1");
         }
         if (const char* e = getenv("GLIMMER_TEST_SMS")) { int v[NG_MAX] = {}; sscanf(e, "%d,%d,%d", v, v + 1, v + 2); if (v[k.rank] > 0) k.sms = std::min(k.sms, v[k.rank]); }   // tests: smaller cards, unequal ones

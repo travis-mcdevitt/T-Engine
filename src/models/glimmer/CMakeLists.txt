@@ -4,11 +4,13 @@
 set(CMAKE_CUDA_FLAGS "${QE_CUDA_FLAGS_USER} ${QE_WIN_CUDA_FLAGS}")
 add_library(gl_obj OBJECT EXCLUDE_FROM_ALL engine.cu attention.cu step_round.cu vision.cu capi_srv.cpp drafter_basis.cpp ${CMAKE_SOURCE_DIR}/src/common/load_safetensors.cpp ${QE_WIN_SRC})
 # Isolated SM75 Windows trial. Keep TileLang headers local to the generated kernel.
-target_sources(gl_obj PRIVATE trial_qkvg.cu)
-set_source_files_properties(trial_qkvg.cu PROPERTIES
+target_sources(gl_obj PRIVATE trial_qkvg.cu trial_mlp.cu)
+set_source_files_properties(trial_qkvg.cu trial_mlp.cu PROPERTIES
   INCLUDE_DIRECTORIES "${TILELANG_ROOT}/src;${TILELANG_ROOT}/3rdparty/cutlass/include;${TILELANG_ROOT}/3rdparty/cutlass/tools/util/include"
   COMPILE_OPTIONS "--expt-relaxed-constexpr;--expt-extended-lambda;-Xcompiler=/utf-8;-w"
   COMPILE_DEFINITIONS "NOMINMAX")
+# Match the engine's silu division and exp semantics. Group conversion and scaling still use explicit RN.
+set_property(SOURCE trial_mlp.cu APPEND PROPERTY COMPILE_OPTIONS "-use_fast_math")
 add_executable(glimmer_run EXCLUDE_FROM_ALL main.cpp $<TARGET_OBJECTS:gl_obj>)
 add_library(qglimmer SHARED EXCLUDE_FROM_ALL capi.cpp $<TARGET_OBJECTS:gl_obj>)
 target_link_libraries(gl_obj PRIVATE CUDA::cudart CUDA::cuda_driver)

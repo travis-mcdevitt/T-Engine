@@ -139,11 +139,53 @@ static bool try_tl_qkvg(Card& c, const Mat& m, const Act& x, int epi, void* y, i
     }
     return take;
 }
+extern "C" cudaError_t g1_tl_mlp(cudaStream_t, bool, const void*, const void*, const float*,
+                                  const void*, const float*, const float*, void*, float*);
+static bool try_tl_mlp(Card& c, const Mat& m, const Act& x, int epi, void* y, int ldy, float* amax) {
+    static_assert(HID == 6656 && FFN == 19968 && GRP == 256 && sizeof(bf16) == 2);
+    const bool gate = epi == E_GLU && m.N == 2*FFN && m.K == HID && y == c.ffn;
+    const bool down = epi == E_BF && m.N == HID && m.K == FFN && y == c.y;
+    if ((!gate && !down) || c.several || !c.whole || c.kv0 || c.nkv != KV_HEADS || x.T <= GRAPH_ROWS)
+        return false;
+    // A full local matrix only, using the exact interleaved pair or down layout from load.cuh.
+    bool packed = false;
+    for (const auto& layer : c.layers) {
+        const Mat& z = gate ? layer.glu : layer.down;
+        if (m.w == z.w && m.sc == z.sc && m.grid == z.grid && m.N == z.N && m.K == z.K) {
+            packed = true;
+            break;
+        }
+    }
+    auto aligned = [](const void* p, size_t a) { return p && !(reinterpret_cast<uintptr_t>(p) % a); };
+    const bool buffers = gate ?
+        (x.q == c.x.q && x.xs == c.x.xs && x.amax == c.x.amax && amax == c.amax_f && aligned(amax,4) && ldy == FFN) :
+        (x.q == c.ffn8 && x.xs == c.ffn_s && x.amax == c.amax_f && !amax && ldy == HID);
+    const bool fit = packed && buffers && !x.x && c.R == 2048 && x.T == 2048 && x.ldt == 2048 &&
+        aligned(m.w,16) && aligned(m.sc,8) && aligned(m.grid,4) && aligned(x.q,16) &&
+        aligned(x.xs,4) && aligned(x.amax,4) && aligned(y,2);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (fit) GL_CK(cudaStreamIsCapturing(c.s, &cap));
+    if (cap != cudaStreamCaptureStatusNone) return false;
+    const bool take = fit && c.tl_mlp;
+    // The preceding residual kernel clears c.amax_f. Keep the stock max reduction and quantizer ordering.
+    if (take) GL_CK(g1_tl_mlp(c.s,gate,m.w,m.sc,m.grid,x.q,x.xs,x.amax,y,amax));
+    if (c.tl_log) {
+        const int j = gate ? 0 : 1;
+        ++c.mlp_calls[j];
+        c.mlp_fit[j] += fit;
+        c.mlp_launch[j] += take;
+        if (c.mlp_calls[j] == 1)
+            fprintf(stderr,"G1_MLP gate=%d T=%d R=%d ldt=%d ldy=%d N=%d K=%d eligible=%d launched=%d\n",
+                    int(gate),x.T,c.R,x.ldt,ldy,m.N,m.K,int(fit),int(take));
+    }
+    return take;
+}
 void Engine::Impl::product(Card& c, const Mat& m, const Act& x, int epi, void* y, int ldy, float* amax) {
     if (!m.N) return;
     maybe_late(c);
     note_product(c, m, x, epi, y, ldy, amax);
     if ((c.tl_on || c.tl_log) && x.T > GRAPH_ROWS && try_tl_qkvg(c, m, x, epi, y, ldy, amax)) return;
+    if ((c.tl_mlp || c.tl_log) && x.T > GRAPH_ROWS && try_tl_mlp(c, m, x, epi, y, ldy, amax)) return;
     if (!c.several && round_product(c.s, c.dev, c.sms, m, x, epi, y, ldy, amax)) return;   // one card, 17 to 32 rows: step_round.cu (GLIMMER_ROUND)
     if (epi == E_GLU) run_product<E_GLU>(c, m, x, y, ldy, amax, now.chunk);
     else if (epi == E_BF) run_product<E_BF>(c, m, x, y, ldy, amax, now.chunk);
@@ -707,6 +749,10 @@ void Engine::Impl::compute(Card& c, const Step& st) {
     };
     if (T <= GRAPH_ROWS && !cut && !st.row0) replay(c, T + 1000 * steered + 2000 * st.fronted + (streamed(T) || (halved(T) && (now.apart || now.gates || now.help)) ? 4000 * (1 + variant(now)) : 0) + (zero ? 1 << 24 : 0), launch); else launch();
     GL_CK(cudaGetLastError());
+    if (c.tl_log && T > GRAPH_ROWS)
+        fprintf(stderr, "G1_CHUNK T=%d want=%d q_calls=%d q_fit=%d q_launch=%d g_calls=%d g_fit=%d g_launch=%d d_calls=%d d_fit=%d d_launch=%d\n",
+                T,nw,c.tl_calls,c.tl_fit,c.tl_launch,c.mlp_calls[0],c.mlp_fit[0],c.mlp_launch[0],
+                c.mlp_calls[1],c.mlp_fit[1],c.mlp_launch[1]);
 }
 
 void Engine::Impl::forward(const std::vector<Run>& runs) {
