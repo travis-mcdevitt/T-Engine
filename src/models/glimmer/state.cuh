@@ -132,6 +132,8 @@ constexpr int MARKS = 1024;                                  // events of a card
 constexpr int X_INST[3][X_KINDS] = {{1, 1, 2, 1, 1, 2, 1}, {2, 2, 4, 2, 2, 4, 2}, {5, 5, 5, 5, 5, 0, 0}};   // instances that take turns: P2P, host memory, there the drafter's (5 layers)
 
 struct Card {
+    bool tl_on = false, tl_log = false;
+    int tl_calls = 0, tl_fit = 0, tl_launch = 0;
     int dev = 0, sms = 82, rank = 0;
     int kv0 = 0, nkv = KV_HEADS;                             // K/V heads it holds for the global layers and computes in a gathered step
     bool whole = true;                                       // all weights: it can take ranges of a prompt. Else only its rows of the matrices

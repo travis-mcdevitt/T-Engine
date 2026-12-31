@@ -63,6 +63,12 @@ void Engine::Impl::start() {
         cudaDeviceProp pr;
         GL_CK(cudaGetDeviceProperties(&pr, k.dev));
         k.sms = pr.multiProcessorCount;
+        if (ng == 1 && pr.major == 7 && pr.minor == 5) {
+            const char* on_tl = getenv("G1_TL_QKVG");
+            const char* log_tl = getenv("G1_TL_STATS");
+            k.tl_on = on_tl && !strcmp(on_tl,"1");
+            k.tl_log = log_tl && !strcmp(log_tl,"1");
+        }
         if (const char* e = getenv("GLIMMER_TEST_SMS")) { int v[NG_MAX] = {}; sscanf(e, "%d,%d,%d", v, v + 1, v + 2); if (v[k.rank] > 0) k.sms = std::min(k.sms, v[k.rank]); }   // tests: smaller cards, unequal ones
         GL_CK(cudaStreamCreate(&k.s)), GL_CK(cudaStreamCreate(&k.copies));
         GL_CK(cudaEventCreateWithFlags(&k.step_ev, cudaEventDisableTiming)), GL_CK(cudaEventCreateWithFlags(&k.copy_ev, cudaEventDisableTiming));

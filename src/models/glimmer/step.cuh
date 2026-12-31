@@ -105,10 +105,45 @@ void Engine::Impl::note_product(const Card& c, const Mat& m, const Act& x, int e
     const size_t T = x.T, v = epi == E_RAW ? 4 : 2, n = (epi == E_GLU || epi == E_SUM ? m.N / 2 : m.N) * v;
     order->launch(c.s, "product", {rect(x.q, m.K, m.K, T, false), rect(x.xs, T * 4, (size_t)x.ldt * 4, m.K / GRP, false), rect(x.amax, T * 4, 0, 1, false), rect(y, n, ldy * v, T, true), rect(amax, T * 4, 0, 1, true)});
 }
+extern "C" cudaError_t g1_tl_qkvg(cudaStream_t, const void*, const void*, const float*,
+                                   const void*, const float*, const float*, void*);
+// Match the actual layer's packed weights, scale/offset pairs and grid. Exclude all partial projections.
+static bool try_tl_qkvg(Card& c, const Mat& m, const Act& x, int epi, void* y, int ldy, float* amax) {
+    static_assert(HID == 6656 && RAW == 8704 && GRP == 256 && KV_HEADS == 2 && sizeof(bf16) == 2);
+    if (c.several || !c.whole || c.nkv != KV_HEADS || c.kv0 || epi != E_BF || y != c.raw ||
+        m.N != RAW || m.K != HID || x.T <= GRAPH_ROWS) return false;
+    bool packed = false;
+    for (const auto& layer : c.layers) {
+        const Mat& z = layer.qkvg;
+        if (m.w == z.w && m.sc == z.sc && m.grid == z.grid && z.N == RAW && z.K == HID) {
+            packed = true;
+            break;
+        }
+    }
+    auto ok = [](const void* p, size_t alignment) { return p && !(reinterpret_cast<uintptr_t>(p) % alignment); };
+    const bool fit = packed && x.T == 2048 && c.R == 2048 && x.ldt == 2048 && ldy == RAW &&
+        x.q == c.x.q && x.xs == c.x.xs && x.amax == c.x.amax && !x.x && !amax &&
+        ok(m.w,16) && ok(m.sc,8) && ok(m.grid,4) && ok(x.q,16) && ok(x.xs,4) && ok(x.amax,4) && ok(y,2);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (fit) GL_CK(cudaStreamIsCapturing(c.s, &cap));
+    if (cap != cudaStreamCaptureStatusNone) return false;
+    const bool take = fit && c.tl_on;
+    if (take) GL_CK(g1_tl_qkvg(c.s, m.w, m.sc, m.grid, x.q, x.xs, x.amax, y));
+    if (c.tl_log) {
+        ++c.tl_calls;
+        c.tl_fit += fit;
+        c.tl_launch += take;
+        if (c.tl_calls == 1 || c.tl_calls % LAYERS == 0)
+            fprintf(stderr, "G1_QKVG T=%d R=%d ldt=%d ldy=%d N=%d K=%d calls=%d eligible=%d launched=%d\n",
+                    x.T,c.R,x.ldt,ldy,m.N,m.K,c.tl_calls,c.tl_fit,c.tl_launch);
+    }
+    return take;
+}
 void Engine::Impl::product(Card& c, const Mat& m, const Act& x, int epi, void* y, int ldy, float* amax) {
     if (!m.N) return;
     maybe_late(c);
     note_product(c, m, x, epi, y, ldy, amax);
+    if ((c.tl_on || c.tl_log) && x.T > GRAPH_ROWS && try_tl_qkvg(c, m, x, epi, y, ldy, amax)) return;
     if (!c.several && round_product(c.s, c.dev, c.sms, m, x, epi, y, ldy, amax)) return;   // one card, 17 to 32 rows: step_round.cu (GLIMMER_ROUND)
     if (epi == E_GLU) run_product<E_GLU>(c, m, x, y, ldy, amax, now.chunk);
     else if (epi == E_BF) run_product<E_BF>(c, m, x, y, ldy, amax, now.chunk);
